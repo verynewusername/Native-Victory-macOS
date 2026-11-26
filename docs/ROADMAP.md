@@ -8,6 +8,8 @@ Updated 26 November 2026. Each problem lists what is already known, so you don't
 
 **Solved since:** the present pass now runs (static samplers in the root layout), so the window shows the game's screens. The boot movie's green frames are gone (its video planes were uploaded before the game decoded into them). A stack overflow at the first draw is fixed (title threads now get at least 8 MiB of stack, since the host builds Metal pipelines on them).
 
+**Solved on 26 November:** the boot movie's constant flicker. World streaming made hundreds of textures hot and the movie's planes waited their turn, so its three frame buffers showed old frames in turn; textures that change repeatedly are now checked at every submission (docs/native-host.md, "The boot movie flickered").
+
 **Now:**
 - Guessed pipelines now read their blend state from the 0x1c8 register image, which fixed the boxed glyphs ([#6](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/6)) and the opaque blocks on LEGAL NOTICES. Culling, depth, stencil and the write mask are still guessed.
 - Check whether the white band on FINISH SETUP is gone too (probably the same cause).
@@ -30,7 +32,7 @@ Updated 26 November 2026. Each problem lists what is already known, so you don't
 
 **Solved on 26 November:** past the menus, the story load used to stall the whole game for 13 to 19 s at its first world frame (about 58 s into the load). The host copied every title memory mapping (about 135,000 once the world is mapped) for every draw and dispatch that reads title memory, under its global lock. It now compares a generation number and looks single mappings up (docs/native-host.md, "The first world frame").
 
-**Now:** about 1 to 6 s into the world the run still ends in an access violation: title memory is overwritten through the page table by 31 compute shaders that follow pointers into title memory. The likely cause is upstream: the world's first frame needs about 200 shaders the translator refuses, so their work is dropped and the data these shaders follow is stale. The largest groups: root constants in a compute shader (about 70 shaders), an image store of some channels (41), a structured buffer of unknown stride (14), a buffer descriptor built around a computed address (12), a cross-lane operation between host waves in divergent code (12). `VICTORY_TRACE_GPU=1` and `VICTORY_DEBUG_NO_DISPATCH` help here.
+**Now:** about 1 to 6 s into the world the run still ends in an access violation: title memory is overwritten through the page table by 31 compute shaders that follow pointers into title memory. The likely cause is upstream: the world's first frame needs about 200 shaders the translator refuses, so their work is dropped and the data these shaders follow is stale. Root constants in compute shaders (about 70) and image stores of some channels (54) are taken since 26 November, which brought the count to 139. The largest groups left: a cross-lane operation between host waves in divergent code (21), a buffer descriptor built around a computed address (18), a structured buffer of unknown stride (15: compute metadata carries no stride and the native host has no view-stride table yet), LDS shared in a wave the host splits (12), a lane-mask join of an untracked mask (12), a descriptor outside the heaps (12). `VICTORY_TRACE_GPU=1` and `VICTORY_DEBUG_NO_DISPATCH` help here.
 
 Before the world, seven shader shapes were refused on the guessed path:
 - pixel: "a computed buffer descriptor used as a view" ×3, "a hardware SGPR input" ×1;

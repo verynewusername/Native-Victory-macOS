@@ -209,6 +209,17 @@ const HOT: u32 = 600;
 const MAX_SYNC_HOT: usize = 32;
 /// Pages of a large hot texture's memory a probe reads, spread over it.
 const PROBE_PAGES: usize = 8;
+/// Pages read from a large texture that changed more than once (a movie's 8 MiB luma plane): a
+/// logo on black changes few of 8 spots, and these are probed at every submission.
+const REPEAT_PAGES: usize = 128;
+/// Textures that changed more than once are probed at every submission, ahead of (and outside
+/// the budget of) those written once after a blank upload: a movie's nine planes, a glyph cache.
+/// World streaming makes hundreds of textures hot at once (456 to 506 during the boot movie);
+/// sharing [`MAX_SYNC_HOT`] with them in turn, a movie plane was probed only every 15 or so
+/// submissions and its new frames were mostly found by the scanner's round (about 250 ms): the
+/// movie advanced three frames at once four times a second and showed its three frame buffers in
+/// turn in between (the flicker of the boot movie).
+const MAX_SYNC_REPEAT: usize = 64;
 /// Bytes sampled per page when probing a large hot texture.
 const PROBE_SAMPLE: usize = 256;
 /// Hot textures up to this size that changed more than once are probed whole (a glyph cache gets
@@ -217,13 +228,13 @@ const PROBE_SAMPLE: usize = 256;
 const PROBE_WHOLE: usize = 4 << 20;
 
 /// Hash of the bytes a probe of `size` bytes at `at` reads: all of them if `whole`, else
-/// `PROBE_PAGES` samples of `PROBE_SAMPLE` bytes spread across the texture, reusing `scratch`.
+/// `pages` samples of `PROBE_SAMPLE` bytes spread across the texture, reusing `scratch`.
 ///
 /// shortcut: when sampled, a write that misses every sampled window goes unseen until the
 /// scanner's next round; a texture the title rewrites whole (a movie's planes) is caught at once.
-fn probe_hash(at: usize, size: usize, whole: bool, scratch: &mut Vec<u8>) -> blake3::Hash {
+fn probe_hash(at: usize, size: usize, whole: bool, pages_read: usize, scratch: &mut Vec<u8>) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
-    if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
+    if whole || size <= pages_read * PROBE_SAMPLE {
         const CHUNK: usize = 1 << 20;
         let cap = size.min(CHUNK);
         if scratch.len() < cap {
@@ -242,14 +253,59 @@ fn probe_hash(at: usize, size: usize, whole: bool, scratch: &mut Vec<u8>) -> bla
     if scratch.len() < PROBE_SAMPLE {
         scratch.resize(PROBE_SAMPLE, 0);
     }
-    for k in 0..PROBE_PAGES {
-        let off = k * pages / PROBE_PAGES * PAGE;
+    for k in 0..pages_read {
+        let off = k * pages / pages_read * PAGE;
         let n = PROBE_SAMPLE.min(size - off);
         scratch[..n].fill(0);
         let _ = super::safe_read((at + off) as *const u8, &mut scratch[..n]);
         hasher.update(&scratch[..n]);
     }
     hasher.finalize()
+}
+
+/// Which hot textures (key, uploads so far) a submission probes, and the round-robin cursor after
+/// it: every one that changed more than once (uploads >= 2, at most `repeat`), then `budget` of the
+/// others in turn from `cursor`.
+fn probe_order(hot: &[(usize, u64)], cursor: usize, repeat: usize, budget: usize) -> (Vec<usize>, usize) {
+    let mut order: Vec<usize> = hot.iter().filter(|(_, u)| *u >= 2).map(|(k, _)| *k).take(repeat).collect();
+    let first = order.len();
+    let mut cursor = cursor;
+    let mut left = budget.min(hot.len());
+    for _ in 0..hot.len() {
+        if left == 0 {
+            break;
+        }
+        let idx = cursor % hot.len();
+        cursor = idx + 1;
+        let key = hot[idx].0;
+        if order[..first].contains(&key) {
+            continue;
+        }
+        order.push(key);
+        left -= 1;
+    }
+    (order, cursor)
+}
+
+/// Probes hot texture `t`: `Some(true)` when its memory changed since its last probe, `Some(false)`
+/// when not (one submission less to stay hot), `None` when it is no longer hot.
+fn probe<B: ResourceBackend>(t: &mut Tracked<B>, scratch: &mut Vec<u8>) -> Option<bool> {
+    if t.hot == 0 {
+        return None;
+    }
+    let repeat = t.uploads >= 2;
+    let whole = repeat && t.info.size <= PROBE_WHOLE;
+    let pages = if repeat { REPEAT_PAGES } else { PROBE_PAGES };
+    let now = probe_hash(t.info.memory as usize, t.info.size, whole, pages, scratch);
+    if t.probe.replace(now) != Some(now) {
+        return Some(true);
+    }
+    t.hot -= 1;
+    if t.hot == 0 {
+        t.probe = None;
+        return None;
+    }
+    Some(false)
 }
 
 /// The key of a texture a view names by address and description (no resource object): a number no
@@ -374,37 +430,33 @@ impl<B: PresentBackend> Title<B> {
     /// found changed since.
     pub fn sync_dirty(&mut self) {
         let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
-        // Hot textures (a movie's planes, a glyph cache) are probed synchronously in O(1) bounded
-        // batches so world streaming (thousands of blank textures) never stalls submissions.
-        let mut budget = self.hot_keys.len().min(MAX_SYNC_HOT);
-        while budget > 0 && !self.hot_keys.is_empty() {
-            budget -= 1;
-            let idx = self.hot_cursor % self.hot_keys.len();
-            let key = self.hot_keys[idx];
-            let Some(t) = self.textures.get_mut(&key) else {
-                self.hot_keys.swap_remove(idx);
-                continue;
-            };
-            if t.hot == 0 {
-                self.hot_keys.swap_remove(idx);
-                continue;
-            }
-            let whole = t.uploads >= 2 && t.info.size <= PROBE_WHOLE;
-            let now = probe_hash(t.info.memory as usize, t.info.size, whole, &mut self.probe_buf);
-            let before = t.probe.replace(now);
-            if before != Some(now) {
-                dirty.insert(key);
-                self.hot_cursor = idx + 1;
-            } else {
-                t.hot -= 1;
-                if t.hot == 0 {
-                    t.probe = None;
-                    self.hot_keys.swap_remove(idx);
-                } else {
-                    self.hot_cursor = idx + 1;
-                }
+        if std::env::var_os("VICTORY_TRACE_PRESENT").is_some() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 == 0 {
+                tracing::warn!(hot = self.hot_keys.len(), scanner_dirty = dirty.len(), "hot textures");
             }
         }
+        // Hot textures that changed more than once (a movie's planes, a glyph cache) are probed at
+        // every submission; the rest (written once after a blank upload: world streaming, often
+        // hundreds) in O(1) bounded batches, so streaming never stalls submissions and never
+        // starves the movie.
+        let entries: Vec<(usize, u64)> = self
+            .hot_keys
+            .iter()
+            .map(|k| (*k, self.textures.get(k).map_or(0, |t| t.uploads)))
+            .collect();
+        let (order, cursor) = probe_order(&entries, self.hot_cursor, MAX_SYNC_REPEAT, MAX_SYNC_HOT);
+        self.hot_cursor = cursor;
+        for key in order {
+            if let Some(t) = self.textures.get_mut(&key)
+                && probe(t, &mut self.probe_buf) == Some(true)
+            {
+                dirty.insert(key);
+            }
+        }
+        // Textures gone or no longer hot leave the list.
+        let textures = &self.textures;
+        self.hot_keys.retain(|k| textures.get(k).is_some_and(|t| t.hot > 0));
         let unloaded = std::mem::take(&mut self.unloaded);
         if unloaded.is_empty() && dirty.is_empty() {
             return;
@@ -442,6 +494,9 @@ impl<B: PresentBackend> Title<B> {
                 }
                 t.hot = HOT;
             }
+            if std::env::var_os("VICTORY_TRACE_PRESENT").is_some() && t.uploads > 0 {
+                tracing::warn!(texture = key, bytes = t.info.size, w = t.info.width, h = t.info.height, "texture re-uploaded");
+            }
             match upload(&host.backend, &t.texture, &t.info, &tiled) {
                 Ok(()) => {
                     t.last = Some(hash);
@@ -466,20 +521,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_movie_is_probed_every_submission_while_the_world_streams() {
+        // Nine movie planes (rewritten every frame) among 500 textures streamed in once each.
+        let mut hot: Vec<(usize, u64)> = (0..500).map(|k| (1000 + k, 1)).collect();
+        for (i, plane) in (0..9).enumerate() {
+            hot.insert(i * 50, (plane, 40));
+        }
+        let mut cursor = 0;
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let (order, next) = probe_order(&hot, cursor, MAX_SYNC_REPEAT, MAX_SYNC_HOT);
+            cursor = next;
+            // Every plane, every submission, outside the streaming budget.
+            assert!((0..9).all(|p| order.contains(&p)), "{order:?}");
+            assert_eq!(order.len(), 9 + MAX_SYNC_HOT);
+            seen.extend(order.iter().filter(|&&k| k >= 1000));
+        }
+        // The streamed textures still all come round, MAX_SYNC_HOT a submission.
+        assert_eq!(seen.len(), 500);
+        // No rewritten textures: the round robin alone, as before.
+        let streaming: Vec<(usize, u64)> = (0..100).map(|k| (k, 1)).collect();
+        let (order, next) = probe_order(&streaming, 90, MAX_SYNC_REPEAT, MAX_SYNC_HOT);
+        assert_eq!(order.len(), MAX_SYNC_HOT);
+        assert_eq!((order[0], order[10], next), (90, 0, 22));
+    }
+
+    #[test]
     fn probe_hash_detects_writes_in_sampled_and_whole_modes() {
         let mut mem = vec![0u8; 16 * 4096];
         let mut scratch = Vec::new();
-        let h0_sampled = probe_hash(mem.as_ptr() as usize, mem.len(), false, &mut scratch);
-        let h0_whole = probe_hash(mem.as_ptr() as usize, mem.len(), true, &mut scratch);
+        let h0_sampled = probe_hash(mem.as_ptr() as usize, mem.len(), false, PROBE_PAGES, &mut scratch);
+        let h0_whole = probe_hash(mem.as_ptr() as usize, mem.len(), true, PROBE_PAGES, &mut scratch);
         // Flip a byte in the first sampled window.
         mem[42] = 0xAB;
-        let h1_sampled = probe_hash(mem.as_ptr() as usize, mem.len(), false, &mut scratch);
-        let h1_whole = probe_hash(mem.as_ptr() as usize, mem.len(), true, &mut scratch);
+        let h1_sampled = probe_hash(mem.as_ptr() as usize, mem.len(), false, PROBE_PAGES, &mut scratch);
+        let h1_whole = probe_hash(mem.as_ptr() as usize, mem.len(), true, PROBE_PAGES, &mut scratch);
         assert_ne!(h0_sampled, h1_sampled);
         assert_ne!(h0_whole, h1_whole);
         // Flip a byte outside sampled windows: whole mode catches it.
         mem[42] = 0;
         mem[1000] = 0xCD;
-        assert_ne!(h0_whole, probe_hash(mem.as_ptr() as usize, mem.len(), true, &mut scratch));
+        assert_ne!(h0_whole, probe_hash(mem.as_ptr() as usize, mem.len(), true, PROBE_PAGES, &mut scratch));
     }
 }

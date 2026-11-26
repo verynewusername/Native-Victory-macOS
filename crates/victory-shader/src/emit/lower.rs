@@ -10356,7 +10356,12 @@ impl<'a> Lower<'a> {
             }
             // shortcut: stores are taken to write all four channels of a
             // float format (the console converts by the view's format).
-            if *dmask != 0xF {
+            // DMASK names the channels the data VGPRs hold, in order from
+            // consecutive VGPRs; a channel it leaves out is written as 0
+            // (AMD's GCN and RDNA ISA manuals, MIMG: "Writes: defines which
+            // components are written with data from VGPRs (missing
+            // components get 0)").
+            if *dmask == 0 || *dmask > 0xF {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -10368,13 +10373,20 @@ impl<'a> Lower<'a> {
                 return Err("image store data");
             };
             let mut vals = Vec::new();
+            let mut held = 0u8;
             for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+                if *dmask >> k & 1 == 0 {
+                    vals.push(self.s.m.f32(0));
+                    continue;
+                }
+                // The next data channel: d16 packs two f16 per VGPR, low half first.
+                let n = held;
+                held += 1;
+                let r = if *d16 { n / 2 } else { n };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if n % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }

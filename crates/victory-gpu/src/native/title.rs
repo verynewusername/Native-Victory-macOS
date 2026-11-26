@@ -13,7 +13,7 @@
 //! delayed or fail asynchronously; submission is not proof that an event will be signalled.
 
 use super::host::NativeHost;
-use super::list::{Binding, ComputePso, NativeList};
+use super::list::{Binding, Cmd, ComputePso, NativeList};
 use super::memory::PoolTable;
 use crate::hold::{Held, Item, ValueWait, World};
 use std::collections::HashMap;
@@ -221,6 +221,8 @@ pub struct Title<B: PresentBackend> {
     requested: HashMap<usize, (u64, std::time::Instant)>,
     /// Unique wait tokens retain fence instances independently of title address reuse.
     waiting: HashMap<usize, Rc<B::Fence>>,
+    /// `VICTORY_TRACE_PRESENT`: the host queue that last drew or cleared each host texture.
+    writers: HashMap<usize, usize>,
     pub stats: Stats,
 }
 
@@ -243,6 +245,7 @@ impl<B: PresentBackend> Title<B> {
             fences: HashMap::new(),
             requested: HashMap::new(),
             waiting: HashMap::new(),
+            writers: HashMap::new(),
             held: Held::new(),
             actions: HashMap::new(),
             next_action: 0,
@@ -373,11 +376,14 @@ impl<B: PresentBackend> Title<B> {
             host,
             queues,
             waiting,
+            writers,
             held,
             actions,
             stats,
             ..
         } = self;
+        let trace = trace_present();
+        let writers = std::cell::RefCell::new(writers);
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
         let fence = |f: usize| {
@@ -391,6 +397,19 @@ impl<B: PresentBackend> Title<B> {
                 return;
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+            if trace {
+                let mut w = writers.borrow_mut();
+                for c in refs.iter().flat_map(|l| l.cmds.iter()) {
+                    let drawn: Vec<&Rc<B::Texture>> = match c {
+                        Cmd::Draw { targets, .. } => targets.color.iter().collect(),
+                        Cmd::Clear { color: Some((t, _)), .. } => vec![t],
+                        _ => continue,
+                    };
+                    for t in drawn {
+                        w.insert(Rc::as_ptr(t) as *const () as usize, Rc::as_ptr(&q) as *const () as usize);
+                    }
+                }
+            }
             if let Err(e) = host.execute(&q, &refs, &[], &[]) {
                 stats.refused += 1;
                 tracing::warn!(error = %e, "a piece of title work was refused");
@@ -404,6 +423,10 @@ impl<B: PresentBackend> Title<B> {
                     }
                 }
                 Some(QueuedAction::Present(queue, surface, texture)) => {
+                    if trace {
+                        let writer = writers.borrow().get(&(Rc::as_ptr(texture) as *const () as usize)).copied();
+                        note_present(writer, Rc::as_ptr(queue) as *const () as usize);
+                    }
                     match host.backend.try_present(queue, surface, texture) {
                         Ok(false) => return false,
                         Ok(true) => {}
@@ -506,6 +529,36 @@ impl<B: PresentBackend> Title<B> {
     /// Makes sure title queue `key` has a backend queue before work is held for it.
     pub fn ensure_queue(&mut self, key: usize) -> Result<(), String> {
         self.queue(key).map(|_| ())
+    }
+}
+
+/// `VICTORY_TRACE_PRESENT=1` (diagnostic, off by default): counts presents whose texture was last
+/// drawn or cleared by work on another host queue than the present's (Metal orders a present only
+/// after the work of its own queue), and logs the counts every 300 presents.
+fn trace_present() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_PRESENT").is_some())
+}
+
+fn note_present(writer: Option<usize>, queue: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SAME: AtomicU64 = AtomicU64::new(0);
+    static OTHER: AtomicU64 = AtomicU64::new(0);
+    static NONE: AtomicU64 = AtomicU64::new(0);
+    match writer {
+        Some(w) if w == queue => SAME.fetch_add(1, Relaxed),
+        Some(_) => OTHER.fetch_add(1, Relaxed),
+        None => NONE.fetch_add(1, Relaxed),
+    };
+    let n = SAME.load(Relaxed) + OTHER.load(Relaxed) + NONE.load(Relaxed);
+    if n % 300 == 1 {
+        tracing::warn!(
+            presents = n,
+            drawn_on_the_present_queue = SAME.load(Relaxed),
+            drawn_on_another_queue = OTHER.load(Relaxed),
+            never_drawn = NONE.load(Relaxed),
+            "presented textures by the queue that last drew them"
+        );
     }
 }
 

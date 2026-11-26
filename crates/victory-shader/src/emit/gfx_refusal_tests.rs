@@ -1747,3 +1747,82 @@ fn guessed_pixel_computed_samplers_and_short_images_remain_refused() {
         ShaderError::Unsupported { offset: at + 12, what: "a computed buffer descriptor used as a view" }
     );
 }
+
+/// An image store of fewer than four channels: DMASK names the channels the
+/// data VGPRs hold, from consecutive VGPRs, and a channel it leaves out is
+/// written as 0 (AMD's ISA manuals, MIMG). Both a single channel (a
+/// one-channel UAV, the common case) and a gap (red and blue) translate.
+#[test]
+fn image_stores_of_some_channels_fill_the_rest_with_zero() {
+    let program = |dmask: u32| -> Vec<u32> {
+        vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0302,
+            0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0x0
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_02F2, // v_mov_b32 v2, 1.0
+            0x7E06_02F4, // v_mov_b32 v3, 2.0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF020_1008 | dmask << 8,
+            0x0003_0200, // image_store v[2:..], v[0:1], s[12:19] dmask:<dmask> dim:2D unorm
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let native = |words: &[u32]| NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    for dmask in [0x1, 0x5, 0x3, 0x8, 0xF] {
+        let n = native(&program(dmask));
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &n).expect("io::raise");
+        let l = lower::lower(&Parts {
+            native: &n,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            view_marks: false,
+        });
+        assert!(l.is_ok(), "dmask {dmask:#x}: {:?}", l.err());
+    }
+}

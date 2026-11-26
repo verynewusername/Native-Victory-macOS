@@ -504,28 +504,58 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
-    let (layout, used) = metadata_resources(meta, FSPX_RECORDS, false)?;
+    let (mut layout, used) = metadata_resources(meta, FSPX_RECORDS)?;
+    let io = ComputeIo {
+        rsrc2: u32_at(packet, PACKET_RSRC2)?,
+        threads: [threads(0)?, threads(1)?, threads(2)?],
+    };
+    size_compute_constants(&mut layout, io.user_sgprs());
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
         vgprs,
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
+        io: StageIo::Cs(io),
         code: code.to_vec(),
     })
 }
 
+/// How many user SGPRs each root-constants parameter of a compute program covers: up to the next
+/// parameter above it, or, for the last one, up to the program's user SGPR count (`rsrc2`), at
+/// least the one dword a record stands for.
+// guess (docs/native-host.md, "Root constants in compute shaders"): the record carries no dword
+// count (its descriptor-dwords byte is 4 for every record of every type). Observed in Grand Theft
+// Auto VI's world compute shaders: one constants record per program, a CBV at b500 or b503, last,
+// in the user SGPR after its descriptor tables. A console loads exactly `rsrc2`'s user SGPRs, so a
+// trailing block cannot reach past them; a program that reads an SGPR no parameter covers is still
+// refused by the translator ("a hardware SGPR input"), not given wrong data.
+fn size_compute_constants(layout: &mut [RootParam], user_sgprs: u8) {
+    for i in 0..layout.len() {
+        if layout[i].root != RootType::Constants {
+            continue;
+        }
+        let start = u32::from(layout[i].user_data);
+        let next = layout
+            .iter()
+            .map(|p| u32::from(p.user_data))
+            .filter(|&u| u > start)
+            .min();
+        let end = next.unwrap_or(u32::from(user_sgprs));
+        // User SGPRs of compute are s0..s15; a parameter past them is spilled, one dword a record.
+        if end > start && end <= 16 {
+            layout[i].sgprs = layout[i].sgprs.max(end - start);
+        }
+    }
+}
+
 /// The root layout and used resources of the tagged records of an FSPX metadata blob, from byte
-/// `first` (compute: 0x18; graphics, whose header is 0x10 bytes: [`crate::emit::graphics`]);
-/// `constants`: root constants are accepted (graphics only).
+/// `first` (compute: 0x18; graphics, whose header is 0x10 bytes: [`crate::emit::graphics`]).
+/// A root-constants record stands for one dword here; the callers widen the block
+/// (`emit::graphics`, [`size_compute_constants`]).
 pub(crate) fn metadata_resources(
     meta: &[u8],
     first: usize,
-    constants: bool,
 ) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
@@ -556,15 +586,35 @@ pub(crate) fn metadata_resources(
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
-            // Root constants: one dword per record (graphics, observed: the sampler index, b500).
-            RootType::Constants if constants => 1,
+            // Root constants: one dword per record (observed: graphics, the sampler index at b500;
+            // compute, b500 or b503 after the tables).
+            RootType::Constants => 1,
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             refused => {
+                // `VICTORY_TRACE_FSPX=1` (diagnostic, off by default): the parsed fields of every
+                // record of a refused metadata blob, to learn the layout of the refused root type.
+                if std::env::var_os("VICTORY_TRACE_FSPX").is_some() {
+                    for r in meta.get(first..).unwrap_or(&[]).as_chunks::<FSPX_RECORD>().0 {
+                        if r[0] != 0x41 {
+                            continue;
+                        }
+                        eprintln!(
+                            "fspx record: kind {} root {} table_offset {} lower_bound {} dwords {} user_data {} slot {}",
+                            r[4],
+                            r[5],
+                            le32(r, 8),
+                            le32(r, 12),
+                            r[20],
+                            r[21],
+                            r[22]
+                        );
+                    }
+                    eprintln!("fspx end");
+                }
                 return Err(ShaderError::FspxRoot {
                     root: e[5],
                     what: match refused {
-                        RootType::Constants => "root constants in a compute shader",
                         RootType::ResourceHeap | RootType::SamplerHeap => {
                             "a descriptor heap (SM 6.6 dynamic resources)"
                         }
@@ -1338,7 +1388,6 @@ pub(crate) mod tests {
                 .to_string()
         };
         for (root, what) in [
-            (0, "root constants in a compute shader"),
             (5, "a descriptor heap (SM 6.6 dynamic resources)"),
             (6, "a descriptor heap (SM 6.6 dynamic resources)"),
             (2, "an unknown root type"),
@@ -1358,5 +1407,36 @@ pub(crate) mod tests {
         );
         root_constants.truncate(40);
         assert!(native_programs(&root_constants).is_err(), "truncated");
+    }
+
+    /// The shape observed in the world's compute shaders: descriptor tables at user data 4 and 5,
+    /// then a root-constants CBV (b500) last. It is accepted, and runs to the program's user SGPR
+    /// count; one in the middle runs to the next parameter.
+    #[test]
+    fn compute_root_constants_span_to_the_next_parameter_or_the_user_sgprs() {
+        let code = [0x00, 0x00, 0x81, 0xBF];
+        let rsrc2 = |user_sgprs: u32| user_sgprs << 1;
+        let trailing = [
+            fspx_resource(3, 3, 0, 12, 4, 0),
+            fspx_resource(0, 3, 0, 105, 5, 1),
+            fspx_resource(2, 0, 0, 500, 6, 2),
+        ];
+        let p = &native_programs(&fspx(&code, rsrc2(10), [64, 1, 1], false, &trailing)).unwrap()[0];
+        let c = p.layout.iter().find(|r| r.root == RootType::Constants).unwrap();
+        assert_eq!((c.user_data, c.sgprs, c.base_register, c.slot), (6, 4, 500, 2));
+        // The tables keep one SGPR each.
+        assert!(p.layout.iter().filter(|r| r.root == RootType::Table).all(|r| r.sgprs == 1));
+        // No user SGPRs past it: the one dword the record stands for.
+        let p = &native_programs(&fspx(&code, rsrc2(7), [64, 1, 1], false, &trailing)).unwrap()[0];
+        assert_eq!(p.layout.iter().find(|r| r.root == RootType::Constants).unwrap().sgprs, 1);
+        let p = &native_programs(&fspx(&code, rsrc2(0), [64, 1, 1], false, &trailing)).unwrap()[0];
+        assert_eq!(p.layout.iter().find(|r| r.root == RootType::Constants).unwrap().sgprs, 1);
+        // Constants before a table end where the table starts.
+        let middle = [
+            fspx_resource(2, 0, 0, 503, 4, 0),
+            fspx_resource(0, 3, 0, 105, 7, 1),
+        ];
+        let p = &native_programs(&fspx(&code, rsrc2(12), [64, 1, 1], false, &middle)).unwrap()[0];
+        assert_eq!(p.layout.iter().find(|r| r.root == RootType::Constants).unwrap().sgprs, 3);
     }
 }

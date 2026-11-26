@@ -403,6 +403,47 @@ pub(crate) fn present(queue: This, resource: This) {
     if tracing_targets() {
         trace_present(resource);
     }
+    // `VICTORY_TRACE_PRESENT=2` (diagnostic, off by default): the frame shown before this one is
+    // read back from its drawable and summed up (mean luma, share of near-black pixels), never
+    // stored: a frame that goes black between two that are not is a flicker.
+    static LUMA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LUMA.get_or_init(|| std::env::var("VICTORY_TRACE_PRESENT").is_ok_and(|v| v == "2")) {
+        // The title texture presented one frame ago (its drawing has had a frame to finish; the
+        // drawable's own contents are not kept once shown).
+        static PREVIOUS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let previous = PREVIOUS.swap(resource as usize, Ordering::Relaxed);
+        let read = (previous != 0).then(|| {
+            with_title(|t| {
+                let info = crate::resource::texture_info(previous as This)?;
+                let tex = t.texture_of(previous)?;
+                let (w, h) = (info.width as usize, info.height as usize);
+                let mut px = vec![0u8; w * h * 4];
+                victory_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut px, w * 4, w * h * 4);
+                // The title's RGBA: swap to the BGRA the sum below reads.
+                for p in px.as_chunks_mut::<4>().0 {
+                    p.swap(0, 2);
+                }
+                Some((w, h, px))
+            })
+            .flatten()
+        });
+        if let Some((w, h, px)) = read.flatten() {
+            let (mut sum, mut dark, mut n) = (0u64, 0u64, 0u64);
+            // Every 8th pixel of every 8th row: BGRA.
+            for y in (0..h).step_by(8) {
+                for x in (0..w).step_by(8) {
+                    let p = &px[(y * w + x) * 4..][..3];
+                    let l = (u64::from(p[2]) * 54 + u64::from(p[1]) * 183 + u64::from(p[0]) * 19) >> 8;
+                    sum += l;
+                    dark += u64::from(l < 8);
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                tracing::warn!(luma = sum / n, dark_percent = dark * 100 / n, "shown frame");
+            }
+        }
+    }
     let shown = with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
         t.present(queue as usize, resource as usize)
