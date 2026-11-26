@@ -26,14 +26,18 @@ Updated 26 November 2026. Each problem lists what is already known, so you don't
 
 **Start here:** `crates/victory-gpu/src/native/` and `queue.rs` for the timeout; `crates/victory-hle/src/modules/gameinput.rs` and `apps/victory/src/window.rs` for input.
 
-## 3. Shader translation gaps
+## 3. The first world frame (story load) and shader translation gaps
 
-Seven shader shapes are still refused, on the guessed path:
+**Solved on 26 November:** past the menus, the story load used to stall the whole game for 13 to 19 s at its first world frame (about 58 s into the load). The host copied every title memory mapping (about 135,000 once the world is mapped) for every draw and dispatch that reads title memory, under its global lock. It now compares a generation number and looks single mappings up (docs/native-host.md, "The first world frame").
+
+**Now:** about 1 to 6 s into the world the run still ends in an access violation: title memory is overwritten through the page table by 31 compute shaders that follow pointers into title memory. The likely cause is upstream: the world's first frame needs about 200 shaders the translator refuses, so their work is dropped and the data these shaders follow is stale. The largest groups: root constants in a compute shader (about 70 shaders), an image store of some channels (41), a structured buffer of unknown stride (14), a buffer descriptor built around a computed address (12), a cross-lane operation between host waves in divergent code (12). `VICTORY_TRACE_GPU=1` and `VICTORY_DEBUG_NO_DISPATCH` help here.
+
+Before the world, seven shader shapes were refused on the guessed path:
 - pixel: "a computed buffer descriptor used as a view" ×3, "a hardware SGPR input" ×1;
   (the first comes only from image instructions: a sampler whose state words are computed, now reported as "a sampler built from computed words", or a 128-bit image descriptor built in code; the address logged is the first use of the result, see docs/native-host.md, "Computed pixel buffers");
 - vertex: "an address in an SGPR that is no root parameter" ×3.
 
-**Start here:** `crates/victory-shader/src/emit/`. Tests use hand-assembled GFX10 code (`gfx_refusal_tests.rs`).
+**Start here:** `crates/victory-shader/src/emit/` and `crates/victory-shader/src/native.rs` (`metadata_resources`, the root-constant refusal). Tests use hand-assembled GFX10 code (`gfx_refusal_tests.rs`).
 
 ## 4. Running without Rosetta (arm64 recompilation)
 

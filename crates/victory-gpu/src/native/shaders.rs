@@ -167,11 +167,17 @@ impl<B: PresentBackend> Title<B> {
         match made {
             Ok(pso) => {
                 self.shaders.pipelines += 1;
-                Pipe::Compute(Rc::new(ComputePso {
+                let made = Rc::new(ComputePso {
                     pso,
                     threads,
                     binding: Some(binding),
-                }))
+                    name: name.to_string(),
+                });
+                if std::env::var_os("VICTORY_TRACE_GPU").is_some() {
+                    // The address `VICTORY_TRACE_GPU` names a dispatch's pipeline by.
+                    tracing::warn!("gpu pipeline {:p} is {name}", &made.pso);
+                }
+                Pipe::Compute(made)
             }
             Err(e) => {
                 self.shaders.refuse(name, format!("conversion: {e}"));

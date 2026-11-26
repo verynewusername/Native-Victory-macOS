@@ -43,6 +43,30 @@ pub struct NativeHost<B: GraphicsBackend> {
 /// drops that draw or dispatch alone).
 const NEVER_SET: &str = "was never set";
 
+/// `VICTORY_TRACE_GPU=1` (diagnostic, off by default): also logs page table rebuilds and the
+/// dispatches that read title memory through the page table (the Metal backend logs each command
+/// buffer at commit and completion).
+fn trace_gpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_GPU").is_some())
+}
+
+/// `VICTORY_DEBUG_NO_DISPATCH`: the host drops compute dispatches (diagnostic, off by default):
+/// `1` every one, else those of the shaders whose names contain one of its comma-separated words
+/// (`compute <hash>`, as the log names them).
+fn no_dispatch(name: &str) -> bool {
+    static SKIP: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        let v = std::env::var("VICTORY_DEBUG_NO_DISPATCH").ok()?;
+        (v != "0").then(|| v.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect())
+    });
+    match skip {
+        None => false,
+        Some(words) if words.len() == 1 && words[0] == "1" => true,
+        Some(words) => words.iter().any(|w| name.contains(w.as_str())),
+    }
+}
+
 /// The host's side of the pool-offset contract ([`super::addr`]).
 struct Contract<B: GraphicsBackend> {
     pairs: Pairs,
@@ -179,6 +203,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             pso: self.backend.create_compute_pipeline(dxil)?,
             threads,
             binding: None,
+            name: String::new(),
         }))
     }
 
@@ -436,12 +461,16 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 heap.count
             ));
         }
-        let (generation, mappings) = self.memory.mappings();
+        // The generation alone first: copying every mapping costs as much as the mappings are
+        // many (one per 64 KiB page the title maps, hundreds of thousands once its world loads),
+        // and this runs for every draw and dispatch that reads title memory.
         if let Some((g, t)) = &*heap.table.borrow()
-            && *g == generation
+            && *g == self.memory.generation()
         {
             return Ok(t.clone());
         }
+        // The table is tagged with the generation its mappings were read at, under one lock.
+        let (generation, mappings) = self.memory.mappings();
         let maps: Vec<Mapping> = mappings
             .iter()
             .map(|(at, len, pool, offset)| Mapping {
@@ -454,6 +483,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
             })
             .collect();
         let mut c = self.contract.borrow_mut();
+        if trace_gpu() {
+            tracing::warn!(generation, mappings = maps.len(), "page table rebuilt");
+        }
         let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
@@ -496,25 +528,20 @@ impl<B: GraphicsBackend> NativeHost<B> {
 
     /// The pair view and the offset in it of root view address `a` (see [`addr::root_view`]).
     fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
-        let maps = self.mapping_list();
-        addr::root_view(&maps, &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
-    }
-
-    /// The pool table as the page table builder reads it.
-    fn mapping_list(&self) -> Vec<Mapping> {
-        self.memory
-            .mappings()
-            .1
-            .iter()
+        // One lookup in the pool table: copying every mapping per root view stalled the host for
+        // seconds once the title had mapped its world.
+        let m = usize::try_from(a)
+            .ok()
+            .and_then(|a| self.memory.mapping_of(a))
             .map(|(at, len, pool, offset)| Mapping {
-                at: *at as u64,
-                len: *len as u64,
+                at: at as u64,
+                len: len as u64,
                 pool: pool.id,
                 base: pool.base,
                 pool_len: pool.len as u64,
-                offset: *offset as u64,
-            })
-            .collect()
+                offset: offset as u64,
+            });
+        addr::root_view_in(m.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
     }
 
     /// What a shader that finds title memory through the page table is given besides its user data:
@@ -811,6 +838,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 Some(b) => {
                     self.translated_args(root, b, heaps.0.as_ref(), &mut p)?;
                     if b.memory {
+                        if trace_gpu() {
+                            tracing::warn!(shader = pso.name, ?groups, "dispatch reads title memory through the page table");
+                        }
                         self.memory_args(heaps.0.as_ref(), &mut p)?;
                     } else if let Some(h) = p.heap.clone() {
                         self.write_pairs(&h)?;
@@ -909,6 +939,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
             let no_target = match c {
                 Cmd::Draw { targets, .. } => targets.color.is_empty() && targets.depth.is_none(),
                 Cmd::Clear { color, depth } => color.is_none() && depth.is_none(),
+                // Diagnostic (`VICTORY_DEBUG_NO_DISPATCH=1`): drop every compute dispatch, to tell
+                // whether title memory corruption comes from compute shader stores.
+                Cmd::Dispatch { pso, .. } => no_dispatch(&pso.name),
                 _ => false,
             };
             if no_target {

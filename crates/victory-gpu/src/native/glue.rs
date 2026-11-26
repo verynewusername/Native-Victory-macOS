@@ -133,8 +133,18 @@ pub(crate) fn with_list<R>(
 
 // --- queues and fences ---
 
+/// `VICTORY_TRACE_WRITES=1`: logs the lists' bottom-of-pipe value writes and value waits, and the
+/// queues' submissions, fence signals and fence waits (diagnostic, off by default).
+fn trace_writes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_WRITES").is_some())
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
+    if trace_writes() {
+        tracing::warn!("queue {:#x} submit lists {:x?}", queue as usize, lists.iter().map(|l| *l as usize).collect::<Vec<_>>());
+    }
     with_title(|t| {
         if t.ensure_queue(queue as usize).is_err() {
             return;
@@ -149,6 +159,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
+    if trace_writes() {
+        tracing::warn!("queue {:#x} signal fence {:#x} to {value}", queue as usize, fence as usize);
+    }
     let initial = crate::fence::initial(fence);
     with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
@@ -157,6 +170,9 @@ pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
+    if trace_writes() {
+        tracing::warn!("queue {:#x} wait fence {:#x} for {value}", queue as usize, fence as usize);
+    }
     let initial = crate::fence::initial(fence);
     with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
@@ -170,6 +186,9 @@ pub(crate) fn queue_released(queue: This) {
 
 /// `ID3D12Fence::Signal`.
 pub(crate) fn fence_signal(fence: This, value: u64) {
+    if trace_writes() {
+        tracing::warn!("cpu signal fence {:#x} to {value}", fence as usize);
+    }
     let initial = crate::fence::initial(fence);
     with_title(|t| t.signal_cpu(fence as usize, initial, value));
 }
@@ -1089,20 +1108,34 @@ pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
 
 /// A bottom-of-pipe value write of `value`, `bytes` long.
 pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) -> bool {
-    if std::env::var_os("VICTORY_TRACE_WRITES").is_some() {
+    if trace_writes() {
         let inside = pools().resolve(address, bytes as u64).is_some();
-        tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}");
+        tracing::warn!("list {:#x} write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}", this as usize);
     }
     with_list(this, |_, l| l.list.write_value(address, value, bytes)).is_some()
 }
 
 /// A wait for a memory value, recorded at the current position of the list.
 pub(crate) fn wait_value(this: This, w: Wait) {
+    if trace_writes() {
+        tracing::warn!(
+            "list {:#x} wait at {:#x} ({} bytes) cmp {} ref {:#x} mask {:#x}",
+            this as usize,
+            w.address,
+            w.bytes,
+            w.comparison,
+            w.reference,
+            w.mask
+        );
+    }
     with_list(this, |_, l| l.wait(w));
 }
 
 /// `Reset`: forgets what was recorded (the host objects it named go with it, under the lock).
 pub(crate) fn reset_list(this: This) {
+    if trace_writes() {
+        tracing::warn!("list {:#x} reset", this as usize);
+    }
     with_list(this, |_, l| l.reset());
 }
 

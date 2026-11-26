@@ -148,8 +148,14 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
 /// UAVs"): the heap index of the view pair's SRV (the UAV is the next entry) and the byte offset of
 /// the address in the view. An address no mapping shows is the null view at offset 0.
 pub fn root_view(maps: &[Mapping], pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
+    let m = maps.iter().find(|m| address >= m.at && address - m.at < m.len);
+    root_view_in(m, pairs, first, address)
+}
+
+/// [`root_view`] with the mapping that shows `address` already found (`None`: no mapping does).
+pub fn root_view_in(m: Option<&Mapping>, pairs: &mut Pairs, first: u32, address: u64) -> (u32, u32) {
     let null = (pair_index(first, 0), 0);
-    let Some(m) = maps.iter().find(|m| address >= m.at && address - m.at < m.len) else {
+    let Some(m) = m.filter(|m| address >= m.at && address - m.at < m.len) else {
         return null;
     };
     let pool_at = m.offset + (address - m.at);
@@ -249,6 +255,24 @@ mod tests {
         assert_eq!(root_view(&maps, &mut pairs, first, 0x20_0000_0010).0, pair_index(first, 2));
         // Nothing mapped: the null view.
         assert_eq!(root_view(&maps, &mut pairs, first, 0x30_0000_0000), (pair_index(first, 0), 0));
+    }
+
+    #[test]
+    fn a_root_view_from_its_mapping_is_the_same_as_from_the_list() {
+        let maps = [
+            map(0x10_0000_0000, 3 * CHUNK, 7, 3 * CHUNK, 0),
+            map(0x20_0000_0000, PAGE, 8, PAGE, 0),
+        ];
+        let first = 1000;
+        for a in [0x10_0000_0000 + CHUNK + 0x123, 0x20_0000_0010, 0x10_0000_0000] {
+            let (mut p, mut q) = (Pairs::default(), Pairs::default());
+            let m = maps.iter().find(|m| a >= m.at && a - m.at < m.len);
+            assert_eq!(root_view_in(m, &mut p, first, a), root_view(&maps, &mut q, first, a), "{a:#x}");
+        }
+        // No mapping, or one that does not show the address: the null view.
+        let mut p = Pairs::default();
+        assert_eq!(root_view_in(None, &mut p, first, 0x30_0000_0000), (pair_index(first, 0), 0));
+        assert_eq!(root_view_in(Some(&maps[1]), &mut p, first, 0x30_0000_0000), (pair_index(first, 0), 0));
     }
 
     /// Where a heap of a thousand title entries has its pairs.

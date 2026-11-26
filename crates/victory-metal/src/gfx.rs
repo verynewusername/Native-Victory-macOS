@@ -288,6 +288,12 @@ fn resource_id(id: MTLResourceID) -> u64 {
     unsafe { std::mem::transmute::<MTLResourceID, u64>(id) }
 }
 
+/// `VICTORY_TRACE_GPU=1`: command buffers are logged at commit and completion (diagnostic).
+fn trace_gpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_GPU").is_some())
+}
+
 fn size(a: [usize; 3]) -> MTLSize {
     MTLSize {
         width: a[0],
@@ -868,11 +874,45 @@ impl GraphicsBackend for Metal {
         for (f, v) in work.signals {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*f.0), *v);
         }
+        // `VICTORY_TRACE_GPU=1` (diagnostic, off by default): every command buffer is logged when
+        // it is committed (its queue, what its passes hold) and when it completes (its GPU time), so
+        // one that never completes, or runs for seconds, can be told apart.
+        let traced = trace_gpu().then(|| {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let passes: Vec<String> = work
+                .passes
+                .iter()
+                .map(|p| match p {
+                    Pass::Compute(ds) => format!(
+                        "compute[{}]",
+                        ds.iter()
+                            .map(|d| format!("{:p} {:?}x{:?}", d.pipeline, d.groups, d.threads_per_group))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Pass::Render(rp) => format!("render({} draws)", rp.draws.len()),
+                    Pass::Blit(ops) => format!("blit({})", ops.len()),
+                })
+                .collect();
+            eprintln!(
+                "gpu cb {n} commit queue {:p} waits {} signals {}: {}",
+                &*queue.0,
+                work.waits.len(),
+                work.signals.len(),
+                passes.join("; ")
+            );
+            n
+        });
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
-        let failed = block2::RcBlock::new(|done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            if let Some(n) = traced {
+                let ms = (done.GPUEndTime() - done.GPUStartTime()) * 1000.0;
+                eprintln!("gpu cb {n} done gpu {ms:.1} ms error {:?}", done.error().map(|e| e.code()));
+            }
             if let Some(e) = done.error()
                 && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20
             {

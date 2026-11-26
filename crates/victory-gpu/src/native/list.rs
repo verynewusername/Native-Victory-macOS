@@ -137,6 +137,8 @@ pub struct ComputePso<B: GraphicsBackend> {
     pub pso: B::Pipeline,
     pub threads: [usize; 3],
     pub binding: Option<Binding>,
+    /// The title shader's name (`compute <hash>`), for diagnostics; empty for host pipelines.
+    pub name: String,
 }
 
 /// One root parameter as the title set it.

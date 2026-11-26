@@ -145,6 +145,17 @@ impl PoolTable {
         (g.generation, maps)
     }
 
+    /// The mapping `addr` lies in, as [`PoolTable::mappings`] lists it: one lookup, not a copy of
+    /// every mapping.
+    pub fn mapping_of(&self, addr: usize) -> Option<(usize, usize, PoolInfo, usize)> {
+        let g = self.lock();
+        let (&at, m) = g.maps.range(..=addr).next_back()?;
+        if addr - at >= m.len {
+            return None;
+        }
+        Some((at, m.len, g.pools.get(&m.pool)?.clone(), m.offset))
+    }
+
     /// Pools released since the last call; the host drops their buffers.
     pub fn take_released(&self) -> Vec<usize> {
         std::mem::take(&mut self.lock().released)
@@ -249,6 +260,51 @@ mod tests {
         assert!(t.resolve(0x7002_fff0, 0x20).is_none());
         // A length that wraps is refused, not followed.
         assert!(t.resolve(0x7000_0000, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn mapping_of_finds_the_one_mapping_an_address_lies_in() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        for i in 0..4 {
+            t.mapped(0x7000_0000 + i * 0x1_0000, 0x1_0000, &p, 0x4_0000 + i * 0x1_0000);
+        }
+        let (at, len, info, offset) = t.mapping_of(0x7002_1234).unwrap();
+        assert_eq!((at, len, info.id, offset), (0x7002_0000, 0x1_0000, 1, 0x6_0000));
+        // The same answer the full list gives.
+        let (_, all) = t.mappings();
+        let listed = all.iter().find(|m| m.0 == at).unwrap();
+        assert_eq!((listed.0, listed.1, listed.3), (at, len, offset));
+        // Last byte in, first byte past, before the first, and in a hole.
+        assert!(t.mapping_of(0x7003_ffff).is_some());
+        assert!(t.mapping_of(0x7004_0000).is_none());
+        assert!(t.mapping_of(0x6fff_ffff).is_none());
+        t.unmapped(0x7001_0000, 0x1_0000);
+        assert!(t.mapping_of(0x7001_0010).is_none());
+        // A mapping of a released pool shows nothing.
+        t.pool_released(&p);
+        assert!(t.mapping_of(0x7000_0000).is_none());
+    }
+
+    /// Looking a mapping up must not depend on how many there are: the host does it per root view,
+    /// and a world's worth of 64 KiB pages is hundreds of thousands of mappings.
+    #[test]
+    fn many_mappings_are_looked_up_without_copying_them() {
+        let t = PoolTable::default();
+        let p = PoolInfo { len: 1 << 34, ..pool(1) };
+        t.pool_created(&p);
+        let n = 200_000usize;
+        for i in 0..n {
+            t.mapped(0x10_0000_0000 + i * 0x1_0000, 0x1_0000, &p, i * 0x1_0000);
+        }
+        let start = std::time::Instant::now();
+        for i in (0..n).step_by(7) {
+            let a = 0x10_0000_0000 + i * 0x1_0000 + 0x40;
+            assert_eq!(t.mapping_of(a).unwrap().3, i * 0x1_0000);
+        }
+        // About 28,600 lookups: a copy of the list per lookup would take minutes.
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
     }
 
     #[test]
